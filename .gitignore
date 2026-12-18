@@ -1,0 +1,33 @@
+# Node / Next.js / NestJS
+node_modules/
+.next/
+dist/
+out/
+tsconfig.tsbuildinfo
+npm-debug.log*
+pnpm-debug.log*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Java / Maven / Gradle
+target/
+build/
+.gradle/
+*.class
+*.jar
+
+# Ambiente
+.env
+.env.local
+.env.*.local
+
+# IDEs e Sistema
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

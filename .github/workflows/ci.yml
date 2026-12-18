@@ -1,0 +1,176 @@
+name: CI - Plataforma Terabits
+
+# Roda em todo push e Pull Request na main
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+
+  # 1. Valida os arquivos de configuração que já existem no repositório
+  validar-configs:
+    name: Validar configurações
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validar sintaxe de todos os arquivos YAML
+        run: |
+          pip install --quiet pyyaml
+          python - <<'EOF'
+          import pathlib, sys, yaml
+          erros = 0
+          ignorados = {'.git', 'node_modules', '.venv'}
+          arquivos = [f for f in pathlib.Path('.').rglob('*') if f.suffix in ('.yml', '.yaml') and not (ignorados & set(f.parts))]
+          for f in arquivos:
+              try:
+                  list(yaml.safe_load_all(f.read_text(encoding='utf-8')))
+                  print(f'OK    {f}')
+              except yaml.YAMLError as e:
+                  print(f'ERRO  {f}\n{e}\n')
+                  erros += 1
+          sys.exit(1 if erros else 0)
+          EOF
+
+      - name: Validar docker-compose do monitoramento
+        if: hashFiles('observability/docker-compose.observability.yml') != ''
+        working-directory: observability
+        env:
+          GRAFANA_ADMIN_PASSWORD: valor-so-para-o-teste
+        run: |
+          docker compose -f docker-compose.observability.yml config -q
+          echo "docker-compose do monitoramento OK"
+
+      - name: Validar prometheus.yml (promtool)
+        if: hashFiles('observability/prometheus.yml') != ''
+        run: |
+          docker run --rm --entrypoint promtool \
+            -v "$PWD/observability:/cfg:ro" \
+            prom/prometheus:latest check config /cfg/prometheus.yml
+
+  # 2. Testa e empacota o frontend e o backend da plataforma.
+  #    Se a pasta não existir ou não tiver código, a etapa só avisa e passa.
+  aplicacoes:
+    name: App ${{ matrix.app }}
+    runs-on: ubuntu-latest
+    needs: validar-configs
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [frontend, backend]
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Definir nome da imagem GHCR (dinâmico e em minúsculas)
+        run: |
+          IMAGE=$(echo "ghcr.io/${{ github.repository }}-${{ matrix.app }}" | tr '[:upper:]' '[:lower:]')
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      - name: Detectar a tecnologia da pasta
+        id: stack
+        run: |
+          if [ ! -d "${{ matrix.app }}" ]; then
+            echo "A pasta ${{ matrix.app }}/ ainda não existe. Nada para testar por enquanto."
+            exit 0
+          fi
+          cd "${{ matrix.app }}"
+          achou=false
+          if [ -f package.json ];     then echo "node=true"   >> "$GITHUB_OUTPUT"; achou=true; fi
+          if [ -f requirements.txt ]; then echo "python=true" >> "$GITHUB_OUTPUT"; achou=true; fi
+          if [ -f pom.xml ];          then echo "java=true"   >> "$GITHUB_OUTPUT"; achou=true; fi
+          if [ -f Dockerfile ];       then echo "docker=true" >> "$GITHUB_OUTPUT"; achou=true; fi
+          if [ "$achou" = false ]; then
+            echo "A pasta ${{ matrix.app }}/ ainda não tem código. Nada para testar por enquanto."
+          fi
+
+      # ---------- Node.js (Next.js, React, NestJS) ----------
+      - name: Configurar Node 22
+        if: steps.stack.outputs.node == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Node - instalar, lint, testes e build
+        if: steps.stack.outputs.node == 'true'
+        working-directory: ${{ matrix.app }}
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm run lint --if-present
+          npm test --if-present
+          npm run build --if-present
+
+      - name: Node - auditoria de dependências
+        if: steps.stack.outputs.node == 'true'
+        working-directory: ${{ matrix.app }}
+        run: npm audit --audit-level=high
+
+      # ---------- Python ----------
+      - name: Configurar Python
+        if: steps.stack.outputs.python == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Python - instalar, segurança e testes
+        if: steps.stack.outputs.python == 'true'
+        working-directory: ${{ matrix.app }}
+        run: |
+          pip install -r requirements.txt bandit pip-audit
+          bandit -r . -x ./tests,./.venv
+          pip-audit -r requirements.txt
+          if grep -qi '^pytest' requirements.txt; then
+            python -m pytest
+          elif [ -d tests ]; then
+            python -m unittest discover -s tests -v
+          fi
+
+      # ---------- Java (Spring Boot / Maven) ----------
+      - name: Configurar Java 17
+        if: steps.stack.outputs.java == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Java - build e testes (Maven)
+        if: steps.stack.outputs.java == 'true'
+        working-directory: ${{ matrix.app }}
+        run: mvn -B verify
+
+      # ---------- Imagem Docker e GHCR ----------
+      - name: Build da imagem Docker
+        if: steps.stack.outputs.docker == 'true'
+        working-directory: ${{ matrix.app }}
+        run: docker build --build-arg APP_VERSION=${{ github.sha }} -t "$IMAGE:${{ github.sha }}" .
+
+      - name: Login no GHCR
+        if: steps.stack.outputs.docker == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publicar imagem no GHCR
+        if: steps.stack.outputs.docker == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        working-directory: ${{ matrix.app }}
+        run: docker push "$IMAGE:${{ github.sha }}"

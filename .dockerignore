@@ -1,0 +1,12 @@
+node_modules
+.next
+.git
+.gitignore
+.env
+.env.local
+.venv
+backend/__pycache__
+backend/**/__pycache__
+**/*.pyc
+tsconfig.tsbuildinfo
+*.log
